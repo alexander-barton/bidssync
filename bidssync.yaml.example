@@ -1,0 +1,38 @@
+bids_dir: ./bids_data
+
+sources:
+  xnat:
+    host: https://xnat.example.org
+    project: MYPROJECT
+    bids_resource: BIDS
+    derivatives:
+      - FMRIPREP
+      - QSIPREP
+
+  redcap:
+    url: https://redcap.example.org/api/
+    # token via env: BIDSSYNC_REDCAP_TOKEN
+
+destinations:
+  xnat:
+    host: https://xnat.example.org
+    project: MYPROJECT
+    pad_width: 8
+
+mapping:
+  id_field: record_id          # REDCap field containing subject ID
+  session_field: redcap_event  # REDCap event → BIDS session
+  file: mapping.csv            # optional CSV override
+
+redcap_to_bids:
+  participants:                # → participants.tsv
+    age_at_scan: age
+    sex: sex
+    handedness: handedness
+  phenotype:                   # → phenotype/<instrument>.tsv
+    phq9:
+      - phq9_total
+      - phq9_q1
+      - phq9_q2
+    gad7:
+      - gad7_total

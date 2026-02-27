@@ -1,0 +1,25 @@
+[project]
+name = "bidssync"
+version = "0.1.0"
+description = "Sync BIDS neuroimaging data with XNAT, REDCap, and other sources"
+readme = "README.md"
+authors = [
+    { name = "alexander-barton", email = "barton.alexs@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "requests",
+    "pyyaml",
+]
+
+[project.scripts]
+bidssync = "bidssync.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.22,<0.10.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+]
