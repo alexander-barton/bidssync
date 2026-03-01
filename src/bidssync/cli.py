@@ -25,8 +25,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Show what would happen without doing it"
     )
     parser.add_argument(
-        "-v", "--verbose", action="store_true",
-        help="Enable verbose logging"
+        "-v", "--verbose", action="count", default=0,
+        help="Increase logging verbosity (-v INFO, -vv DEBUG, -vvv DEBUG+thread/module)"
     )
     parser.add_argument(
         "--log-file", type=Path,
@@ -138,16 +138,36 @@ def _add_redcap_pull_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _setup_logging(verbose: bool, log_file: Path | None) -> None:
-    """Configure logging."""
-    log_level = logging.DEBUG if verbose else logging.INFO
-    log_format = "%(asctime)s [%(levelname)s] %(message)s"
+def _setup_logging(verbose: int, log_file: Path | None) -> None:
+    """Configure logging.
+
+    Args:
+        verbose: Verbosity level.
+            0 = WARNING (errors and warnings only)
+            1 = INFO (progress summaries, resource-level results)
+            2 = DEBUG (per-file detail, delta comparisons, HTTP status codes)
+            3+ = DEBUG with module name and thread name in format
+        log_file: Optional path to write logs.
+    """
+    if verbose >= 2:
+        log_level = logging.DEBUG
+    elif verbose == 1:
+        log_level = logging.INFO
+    else:
+        log_level = logging.WARNING
+
+    if verbose >= 3:
+        log_format = "%(asctime)s [%(levelname)s] %(name)s (%(threadName)s) %(message)s"
+    else:
+        log_format = "%(asctime)s [%(levelname)s] %(message)s"
 
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if log_file:
         handlers.append(logging.FileHandler(log_file))
 
-    logging.basicConfig(level=log_level, format=log_format, handlers=handlers)
+    logging.basicConfig(
+        level=log_level, format=log_format, handlers=handlers, force=True
+    )
 
 
 def _handle_pull_xnat(args: argparse.Namespace) -> None:
@@ -332,7 +352,7 @@ def main() -> None:
         raise SystemExit(1)
 
     _setup_logging(
-        verbose=getattr(args, "verbose", False),
+        verbose=getattr(args, "verbose", 0),
         log_file=getattr(args, "log_file", None),
     )
 

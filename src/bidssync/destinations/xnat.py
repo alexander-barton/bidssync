@@ -1,9 +1,12 @@
 """XNAT push logic — upload BIDS data to XNAT session-level resources."""
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import requests
 
 from bidssync.bids import XNATFileInfo
 from bidssync.mapping import detect_scantype, load_mapping, resolve_xnat_session
@@ -17,6 +20,14 @@ from bidssync.sources.xnat import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _format_error(e: Exception) -> str:
+    """Format an exception for logging, extracting HTTP detail if available."""
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        body = e.response.text[:500] if e.response.text else "(empty)"
+        return f"HTTP {e.response.status_code}: {body}"
+    return f"{type(e).__name__}: {e}"
 
 
 def find_xnat_experiment_id(
@@ -35,11 +46,14 @@ def create_resource(
 ) -> None:
     """Create a resource on an XNAT experiment if it doesn't exist."""
     session = conn.get_session()
-    resp = session.put(
-        f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}",
-        timeout=30,
-    )
-    resp.raise_for_status()
+    url = f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}"
+    resp = session.put(url, timeout=30)
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError:
+        body = resp.text[:500] if resp.text else "(empty)"
+        logger.error(f"HTTP {resp.status_code} creating resource {resource_label}: {body}")
+        raise
     logger.debug(f"Created/verified resource {resource_label} on {experiment_id}")
 
 
@@ -51,15 +65,21 @@ def upload_file(
     local_path: Path,
 ) -> None:
     """Upload a single file to an XNAT resource."""
+    url = f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}/files/{remote_path}"
+    file_size = local_path.stat().st_size
+    logger.debug(f"Uploading {remote_path} ({file_size} bytes) -> {url}")
     session = conn.get_session()
+    start = time.monotonic()
     with open(local_path, "rb") as f:
         resp = session.put(
-            f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}/files/{remote_path}",
+            url,
             data=f,
             headers={"Content-Type": "application/octet-stream"},
             timeout=300,
         )
     resp.raise_for_status()
+    elapsed = time.monotonic() - start
+    logger.debug(f"Uploaded {remote_path} ({file_size} bytes) -> HTTP {resp.status_code} in {elapsed:.1f}s")
 
 
 @dataclass
@@ -86,24 +106,39 @@ def upload_resource(
 ) -> UploadResult:
     """Upload files to an XNAT resource."""
     result = UploadResult(xnat_session=xnat_session, resource_label=resource_label)
+    total = len(local_files)
+    total_bytes = 0
 
     try:
         create_resource(conn, experiment_id, resource_label)
     except Exception as e:
-        result.fail_count = len(local_files)
-        result.errors.append(f"Failed to create resource: {e}")
+        result.fail_count = total
+        result.errors.append(f"Failed to create resource: {_format_error(e)}")
         return result
 
-    for local_path, remote_path in local_files:
+    start = time.monotonic()
+    for i, (local_path, remote_path) in enumerate(local_files, 1):
         try:
+            total_bytes += local_path.stat().st_size
             upload_file(conn, experiment_id, resource_label, remote_path, local_path)
             result.success_count += 1
-            logger.debug(f"Uploaded {remote_path}")
         except Exception as e:
             result.fail_count += 1
-            result.errors.append(f"{remote_path}: {e}")
-            logger.error(f"Failed to upload {remote_path}: {e}")
+            detail = _format_error(e)
+            result.errors.append(f"{remote_path}: {detail}")
+            logger.error(f"Failed to upload {remote_path}: {detail}")
 
+        if i % 50 == 0 or i == total:
+            logger.info(
+                f"Progress {resource_label}@{xnat_session}: "
+                f"{i}/{total} files ({result.success_count} ok, {result.fail_count} failed)"
+            )
+
+    elapsed = time.monotonic() - start
+    logger.info(
+        f"Finished {resource_label}@{xnat_session}: "
+        f"{result.success_count}/{total} files, {total_bytes} bytes in {elapsed:.1f}s"
+    )
     return result
 
 
@@ -121,7 +156,10 @@ def check_resource_delta_remote(
     """
     try:
         xnat_files = list_resource_files(conn, experiment_id, resource_label)
-    except Exception:
+    except Exception as e:
+        logger.warning(
+            f"Could not list remote files for {resource_label} on {experiment_id}: {e} — uploading all"
+        )
         return local_files
 
     remote_by_path: dict[str, int] = {f.path: f.size for f in xnat_files}
@@ -130,7 +168,11 @@ def check_resource_delta_remote(
     for local_path, remote_path in local_files:
         local_size = local_path.stat().st_size
         remote_size = remote_by_path.get(remote_path)
-        if remote_size is None or remote_size != local_size:
+        match = remote_size is not None and remote_size == local_size
+        logger.debug(
+            f"Delta: {remote_path} local={local_size} remote={remote_size} -> {'skip' if match else 'upload'}"
+        )
+        if not match:
             need_upload.append((local_path, remote_path))
 
     return need_upload
@@ -263,13 +305,20 @@ def process_upload(conn: XNATConnection, task: UploadTask) -> UploadResult:
         f"{task.bids_subject}/{task.bids_session} -> "
         f"XNAT:{task.xnat_session} ({len(task.local_files)} files)"
     )
-    return upload_resource(
+    start = time.monotonic()
+    result = upload_resource(
         conn,
         task.experiment_id,
         task.resource_label,
         task.local_files,
         task.xnat_session,
     )
+    elapsed = time.monotonic() - start
+    logger.info(
+        f"Completed {task.resource_label} for {task.xnat_session} in {elapsed:.1f}s: "
+        f"{result.success_count} ok, {result.fail_count} failed"
+    )
+    return result
 
 
 def push(

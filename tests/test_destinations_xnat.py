@@ -1,11 +1,16 @@
 """Tests for bidssync.destinations.xnat module."""
 
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
 
 from bidssync.destinations.xnat import (
     UploadResult,
     UploadTask,
+    check_resource_delta_remote,
     collect_derivative_files,
     collect_files,
     create_resource,
@@ -147,3 +152,142 @@ class TestUploadResult:
     def test_failure_property(self):
         r = UploadResult(xnat_session="S", resource_label="R", success_count=3, fail_count=2)
         assert r.success is False
+
+
+class TestUploadFileLogging:
+    def test_logs_on_success(self, tmp_path, caplog):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_session.put.return_value = mock_resp
+
+        f = tmp_path / "test.nii"
+        f.write_text("data")
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            with caplog.at_level(logging.DEBUG):
+                upload_file(conn, "EXP1", "BIDS", "sub-01/test.nii", f)
+
+        assert any("Uploading sub-01/test.nii" in m for m in caplog.messages)
+        assert any("Uploaded sub-01/test.nii" in m for m in caplog.messages)
+
+    def test_raises_on_http_error(self, tmp_path):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 409
+        mock_resp.text = "Conflict: file exists"
+        mock_resp.raise_for_status.side_effect = requests.HTTPError(response=mock_resp)
+        mock_session.put.return_value = mock_resp
+
+        f = tmp_path / "test.nii"
+        f.write_text("data")
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            with pytest.raises(requests.HTTPError):
+                upload_file(conn, "EXP1", "BIDS", "sub-01/test.nii", f)
+
+
+class TestCreateResourceLogging:
+    def test_logs_on_http_error(self, caplog):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 500
+        mock_resp.text = "Internal Server Error"
+        mock_resp.raise_for_status.side_effect = requests.HTTPError(response=mock_resp)
+        mock_session.put.return_value = mock_resp
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            with caplog.at_level(logging.DEBUG):
+                with pytest.raises(requests.HTTPError):
+                    create_resource(conn, "EXP1", "BIDS")
+
+        assert any("HTTP 500" in m and "creating resource BIDS" in m for m in caplog.messages)
+
+
+class TestUploadResourceLogging:
+    def test_logs_progress_and_timing(self, tmp_path, caplog):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_session.put.return_value = mock_resp
+
+        f = tmp_path / "file.nii"
+        f.write_text("data")
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            with caplog.at_level(logging.DEBUG):
+                result = upload_resource(
+                    conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")], "SESS1"
+                )
+
+        assert result.success_count == 1
+        assert any("Finished BIDS@SESS1" in m for m in caplog.messages)
+
+    def test_logs_http_detail_on_file_failure(self, tmp_path, caplog):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        # First put succeeds (create_resource), second fails (upload_file)
+        mock_resp_ok = MagicMock()
+        mock_resp_ok.raise_for_status = MagicMock()
+        mock_resp_fail = MagicMock()
+        mock_resp_fail.status_code = 500
+        mock_resp_fail.text = "Server Error"
+        mock_resp_fail.raise_for_status.side_effect = requests.HTTPError(response=mock_resp_fail)
+        mock_session.put.side_effect = [mock_resp_ok, mock_resp_fail]
+
+        f = tmp_path / "file.nii"
+        f.write_text("data")
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            with caplog.at_level(logging.ERROR):
+                result = upload_resource(
+                    conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")], "SESS1"
+                )
+
+        assert result.fail_count == 1
+        # Errors list should contain HTTP status and response body
+        assert any("HTTP 500" in e and "Server Error" in e for e in result.errors)
+        # Log message should show which file failed with HTTP detail
+        assert any(
+            "sub-01/file.nii" in m and "HTTP 500" in m and "Server Error" in m
+            for m in caplog.messages
+        )
+
+
+class TestCheckResourceDeltaRemoteLogging:
+    def test_logs_warning_on_exception(self, tmp_path, caplog):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        f = tmp_path / "file.nii"
+        f.write_text("data")
+
+        with patch("bidssync.destinations.xnat.list_resource_files", side_effect=Exception("network")):
+            with caplog.at_level(logging.WARNING):
+                result = check_resource_delta_remote(
+                    conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")]
+                )
+
+        assert len(result) == 1
+        assert any("Could not list remote files" in m for m in caplog.messages)
+
+    def test_logs_delta_comparison(self, tmp_path, caplog):
+        from bidssync.bids import XNATFileInfo
+
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        f = tmp_path / "file.nii"
+        f.write_text("data")
+
+        mock_files = [XNATFileInfo(path="sub-01/file.nii", size=f.stat().st_size)]
+        with patch("bidssync.destinations.xnat.list_resource_files", return_value=mock_files):
+            with caplog.at_level(logging.DEBUG):
+                result = check_resource_delta_remote(
+                    conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")]
+                )
+
+        assert len(result) == 0  # sizes match, skip
+        assert any("Delta:" in m and "skip" in m for m in caplog.messages)

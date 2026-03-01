@@ -1,6 +1,7 @@
 """XNAT pull logic — download BIDS data from XNAT and reconstruct directory structure."""
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +29,12 @@ def authenticate(host: str, username: str, password: str) -> XNATConnection:
         auth=(username, password),
         timeout=30
     )
-    resp.raise_for_status()
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError:
+        body = resp.text[:500] if resp.text else "(empty)"
+        logger.error(f"HTTP {resp.status_code} authenticating to {host}: {body}")
+        raise
     jsessionid = resp.text.strip()
 
     logger.info(f"Authenticated to {host}")
@@ -119,19 +125,33 @@ def download_resource_zip(
     resource_label: str
 ) -> bytes:
     """Download a resource as a zip archive."""
+    url = f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}/files"
+    logger.debug(f"Downloading {resource_label} from {url}")
     session = conn.get_session()
+    start = time.monotonic()
     resp = session.get(
-        f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}/files",
+        url,
         params={"format": "zip"},
         stream=True,
         timeout=300  # 5 min timeout for large downloads
     )
-    resp.raise_for_status()
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError:
+        body = resp.text[:500] if resp.text else "(empty)"
+        logger.error(f"HTTP {resp.status_code} downloading {resource_label}: {body}")
+        raise
 
     chunks = []
     for chunk in resp.iter_content(chunk_size=8192):
         chunks.append(chunk)
-    return b"".join(chunks)
+    data = b"".join(chunks)
+    elapsed = time.monotonic() - start
+    logger.debug(
+        f"Downloaded {resource_label} -> HTTP {resp.status_code}, "
+        f"{len(data)} bytes in {elapsed:.1f}s"
+    )
+    return data
 
 
 @dataclass

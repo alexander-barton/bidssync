@@ -1,14 +1,17 @@
 """Tests for bidssync.sources.xnat module."""
 
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from bidssync.bids import XNATFileInfo
 from bidssync.nsessions import XNATConnection
 from bidssync.sources.xnat import (
     DownloadTask,
     authenticate,
+    download_resource_zip,
     get_resources,
     get_sessions,
     get_subject_label,
@@ -120,3 +123,54 @@ class TestLogout:
         with patch.object(conn, "get_session", return_value=mock_session):
             # Should not raise
             logout(conn)
+
+
+class TestAuthenticateLogging:
+    def test_logs_on_http_error(self, caplog):
+        with patch("bidssync.sources.xnat.requests.post") as mock_post:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 401
+            mock_resp.text = "Unauthorized"
+            mock_resp.raise_for_status.side_effect = requests.HTTPError(response=mock_resp)
+            mock_post.return_value = mock_resp
+
+            with caplog.at_level(logging.ERROR):
+                with pytest.raises(requests.HTTPError):
+                    authenticate("https://xnat.example.org", "user", "wrong")
+
+        assert any("HTTP 401" in m and "authenticating" in m for m in caplog.messages)
+
+
+class TestDownloadResourceZipLogging:
+    def test_logs_on_success(self, caplog):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.iter_content.return_value = [b"zipdata"]
+        mock_session.get.return_value = mock_resp
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            with caplog.at_level(logging.DEBUG):
+                data = download_resource_zip(conn, "EXP1", "BIDS")
+
+        assert data == b"zipdata"
+        assert any("Downloading BIDS" in m for m in caplog.messages)
+        assert any("Downloaded BIDS" in m for m in caplog.messages)
+
+    def test_logs_on_http_error(self, caplog):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 404
+        mock_resp.text = "Not Found"
+        mock_resp.raise_for_status.side_effect = requests.HTTPError(response=mock_resp)
+        mock_session.get.return_value = mock_resp
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            with caplog.at_level(logging.DEBUG):
+                with pytest.raises(requests.HTTPError):
+                    download_resource_zip(conn, "EXP1", "BIDS")
+
+        assert any("HTTP 404" in m and "downloading BIDS" in m for m in caplog.messages)

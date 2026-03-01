@@ -1,11 +1,12 @@
 """Tests for bidssync.cli module."""
 
+import logging
 import sys
 from unittest.mock import patch
 
 import pytest
 
-from bidssync.cli import main
+from bidssync.cli import _setup_logging, main
 
 
 class TestCLI:
@@ -129,3 +130,60 @@ class TestCLI:
                 call_kwargs = mock_pull.call_args[1]
                 assert call_kwargs["url"] == "https://redcap.example.org/api/"
                 assert call_kwargs["token"] == "mytoken"
+
+
+class TestSetupLogging:
+    def setup_method(self):
+        # Force-reset root logger so basicConfig takes effect
+        root = logging.getLogger()
+        root.handlers.clear()
+        root.manager.loggerClass = None
+        logging.root.handlers = []
+
+    def teardown_method(self):
+        root = logging.getLogger()
+        root.handlers.clear()
+        root.setLevel(logging.WARNING)
+
+    def test_default_is_warning(self):
+        _setup_logging(verbose=0, log_file=None)
+        root = logging.getLogger()
+        assert root.level == logging.WARNING
+
+    def test_v_is_info(self):
+        _setup_logging(verbose=1, log_file=None)
+        root = logging.getLogger()
+        assert root.level == logging.INFO
+
+    def test_vv_is_debug(self):
+        _setup_logging(verbose=2, log_file=None)
+        root = logging.getLogger()
+        assert root.level == logging.DEBUG
+
+    def test_vvv_is_debug_with_extended_format(self):
+        _setup_logging(verbose=3, log_file=None)
+        root = logging.getLogger()
+        assert root.level == logging.DEBUG
+        handler = root.handlers[0]
+        assert "threadName" in handler.formatter._fmt
+        assert "name" in handler.formatter._fmt
+
+    def test_verbose_flag_counts(self):
+        """Test that -v/-vv/-vvv are parsed as count 1/2/3."""
+        import argparse
+        from bidssync.cli import _add_common_args
+
+        parser = argparse.ArgumentParser()
+        _add_common_args(parser)
+
+        args = parser.parse_args([])
+        assert args.verbose == 0
+
+        args = parser.parse_args(["-v"])
+        assert args.verbose == 1
+
+        args = parser.parse_args(["-vv"])
+        assert args.verbose == 2
+
+        args = parser.parse_args(["-vvv"])
+        assert args.verbose == 3
