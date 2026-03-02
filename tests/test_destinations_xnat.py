@@ -8,6 +8,7 @@ import pytest
 import requests
 
 from bidssync.destinations.xnat import (
+    DeltaResult,
     UploadResult,
     UploadTask,
     check_resource_delta_remote,
@@ -17,6 +18,7 @@ from bidssync.destinations.xnat import (
     discover_bids_sessions,
     upload_file,
     upload_resource,
+    upload_resource_zip,
 )
 from bidssync.nsessions import XNATConnection
 
@@ -310,7 +312,7 @@ class TestCheckResourceDeltaRemoteLogging:
                     conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")]
                 )
 
-        assert len(result) == 1
+        assert len(result.new_files) == 1
         assert any("Could not list remote files" in m for m in caplog.messages)
 
     def test_logs_delta_comparison(self, tmp_path, caplog):
@@ -327,5 +329,138 @@ class TestCheckResourceDeltaRemoteLogging:
                     conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")]
                 )
 
-        assert len(result) == 0  # sizes match, skip
+        assert len(result.unchanged_files) == 1
+        assert len(result.new_files) == 0
+        assert len(result.changed_files) == 0
         assert any("Delta:" in m and "skip" in m for m in caplog.messages)
+
+
+class TestDeltaResult:
+    def test_classifies_new_changed_unchanged(self, tmp_path):
+        from bidssync.bids import XNATFileInfo
+
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+
+        f_new = tmp_path / "new.nii"
+        f_new.write_text("new data")
+        f_changed = tmp_path / "changed.nii"
+        f_changed.write_text("changed data longer")
+        f_same = tmp_path / "same.nii"
+        f_same.write_text("same")
+
+        local_files = [
+            (f_new, "sub-01/new.nii"),
+            (f_changed, "sub-01/changed.nii"),
+            (f_same, "sub-01/same.nii"),
+        ]
+
+        mock_files = [
+            XNATFileInfo(path="sub-01/changed.nii", size=5),  # different size
+            XNATFileInfo(path="sub-01/same.nii", size=f_same.stat().st_size),
+        ]
+
+        with patch("bidssync.destinations.xnat.list_resource_files", return_value=mock_files):
+            result = check_resource_delta_remote(conn, "EXP1", "BIDS", local_files)
+
+        assert len(result.new_files) == 1
+        assert result.new_files[0][1] == "sub-01/new.nii"
+        assert len(result.changed_files) == 1
+        assert result.changed_files[0][1] == "sub-01/changed.nii"
+        assert len(result.unchanged_files) == 1
+        assert result.unchanged_files[0][1] == "sub-01/same.nii"
+
+    def test_exception_returns_all_as_new(self, tmp_path):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        f = tmp_path / "file.nii"
+        f.write_text("data")
+
+        with patch("bidssync.destinations.xnat.list_resource_files", side_effect=Exception("fail")):
+            result = check_resource_delta_remote(conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")])
+
+        assert len(result.new_files) == 1
+        assert len(result.changed_files) == 0
+        assert len(result.unchanged_files) == 0
+
+
+class TestUploadResourceZip:
+    def test_zip_upload_success(self, tmp_path):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_session.put.return_value = mock_resp
+
+        f1 = tmp_path / "file1.nii"
+        f1.write_text("data1")
+        f2 = tmp_path / "file2.nii"
+        f2.write_text("data2")
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            result = upload_resource_zip(
+                conn, "EXP1", "BIDS",
+                [(f1, "sub-01/file1.nii"), (f2, "sub-01/file2.nii")],
+                "SESS1",
+            )
+
+        assert result.success_count == 2
+        assert result.fail_count == 0
+        assert result.success is True
+
+    def test_zip_upload_sends_extract_param(self, tmp_path):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_session.put.return_value = mock_resp
+
+        f = tmp_path / "file.nii"
+        f.write_text("data")
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            upload_resource_zip(conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")], "SESS1")
+
+        # First put is create_resource, second is the zip upload
+        zip_call = mock_session.put.call_args_list[1]
+        assert zip_call.kwargs["params"] == {"extract": "true"}
+        assert zip_call.kwargs["headers"]["Content-Type"] == "application/zip"
+
+    def test_zip_upload_overwrite_param(self, tmp_path):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_session.put.return_value = mock_resp
+
+        f = tmp_path / "file.nii"
+        f.write_text("data")
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            upload_resource_zip(
+                conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")], "SESS1", overwrite=True,
+            )
+
+        zip_call = mock_session.put.call_args_list[1]
+        assert zip_call.kwargs["params"] == {"extract": "true", "overwrite": "true"}
+
+    def test_zip_upload_failure(self, tmp_path):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp_ok = MagicMock()
+        mock_resp_ok.raise_for_status = MagicMock()
+        mock_resp_fail = MagicMock()
+        mock_resp_fail.status_code = 500
+        mock_resp_fail.text = "Server Error"
+        mock_resp_fail.raise_for_status.side_effect = requests.HTTPError(response=mock_resp_fail)
+        mock_session.put.side_effect = [mock_resp_ok, mock_resp_fail]
+
+        f = tmp_path / "file.nii"
+        f.write_text("data")
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            result = upload_resource_zip(
+                conn, "EXP1", "BIDS", [(f, "sub-01/file.nii")], "SESS1",
+            )
+
+        assert result.fail_count == 1
+        assert result.success_count == 0
+        assert not result.success

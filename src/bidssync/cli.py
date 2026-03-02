@@ -98,12 +98,12 @@ def _add_xnat_push_args(parser: argparse.ArgumentParser) -> None:
         help="Zero-pad width for subject number (default: 8)"
     )
     parser.add_argument(
-        "--skip-existing", action="store_true",
-        help="Skip resources that already exist on XNAT"
+        "--overwrite", action="store_true",
+        help="Overwrite existing resources/files on XNAT"
     )
     parser.add_argument(
         "--delta", action="store_true",
-        help="Only upload files missing or size-changed on XNAT"
+        help="Per-file upload: skip unchanged files, warn on size changes (add --overwrite to upload changed files)"
     )
     parser.add_argument(
         "--bids-subjects", nargs="+",
@@ -255,7 +255,7 @@ def _handle_push_xnat(args: argparse.Namespace) -> None:
         no_bids=args.no_bids,
         mapping_file=mapping_file,
         pad_width=pad_width,
-        skip_existing=args.skip_existing,
+        overwrite=args.overwrite,
         delta=args.delta,
         bids_subjects=args.bids_subjects,
         bids_sessions=args.bids_sessions,

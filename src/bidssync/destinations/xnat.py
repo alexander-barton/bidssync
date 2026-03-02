@@ -1,7 +1,9 @@
 """XNAT push logic — upload BIDS data to XNAT session-level resources."""
 
+import io
 import logging
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,17 +68,20 @@ def upload_file(
     resource_label: str,
     remote_path: str,
     local_path: Path,
+    overwrite: bool = False,
 ) -> None:
     """Upload a single file to an XNAT resource."""
     url = f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}/files/{remote_path}"
     file_size = local_path.stat().st_size
     logger.debug(f"Uploading {remote_path} ({file_size} bytes) -> {url}")
     session = conn.get_session()
+    params = {"overwrite": "true"} if overwrite else {}
     start = time.monotonic()
     with open(local_path, "rb") as f:
         resp = session.put(
             url,
             data=f,
+            params=params,
             headers={"Content-Type": "application/octet-stream"},
             timeout=300,
         )
@@ -100,12 +105,21 @@ class UploadResult:
         return self.fail_count == 0
 
 
+@dataclass
+class DeltaResult:
+    """Result of comparing local files against XNAT resource."""
+    new_files: list[tuple[Path, str]]       # not on XNAT
+    changed_files: list[tuple[Path, str]]   # size mismatch
+    unchanged_files: list[tuple[Path, str]] # size matches
+
+
 def upload_resource(
     conn: XNATConnection,
     experiment_id: str,
     resource_label: str,
     local_files: list[tuple[Path, str]],
     xnat_session: str,
+    overwrite: bool = False,
 ) -> UploadResult:
     """Upload files to an XNAT resource."""
     result = UploadResult(xnat_session=xnat_session, resource_label=resource_label)
@@ -123,7 +137,7 @@ def upload_resource(
     for i, (local_path, remote_path) in enumerate(local_files, 1):
         try:
             total_bytes += local_path.stat().st_size
-            upload_file(conn, experiment_id, resource_label, remote_path, local_path)
+            upload_file(conn, experiment_id, resource_label, remote_path, local_path, overwrite=overwrite)
             result.success_count += 1
         except Exception as e:
             result.fail_count += 1
@@ -150,12 +164,11 @@ def check_resource_delta_remote(
     experiment_id: str,
     resource_label: str,
     local_files: list[tuple[Path, str]],
-) -> list[tuple[Path, str]]:
+) -> DeltaResult:
     """
     Compare XNAT file listing against local files by size.
 
-    Returns list of (local_path, remote_path) that need uploading
-    (missing on XNAT or size mismatch).
+    Returns a DeltaResult with files categorised as new, changed, or unchanged.
     """
     try:
         xnat_files = list_resource_files(conn, experiment_id, resource_label)
@@ -163,22 +176,81 @@ def check_resource_delta_remote(
         logger.warning(
             f"Could not list remote files for {resource_label} on {experiment_id}: {e} — uploading all"
         )
-        return local_files
+        return DeltaResult(new_files=list(local_files), changed_files=[], unchanged_files=[])
 
     remote_by_path: dict[str, int] = {f.path: f.size for f in xnat_files}
 
-    need_upload = []
+    new_files = []
+    changed_files = []
+    unchanged_files = []
     for local_path, remote_path in local_files:
         local_size = local_path.stat().st_size
         remote_size = remote_by_path.get(remote_path)
-        match = remote_size is not None and remote_size == local_size
-        logger.debug(
-            f"Delta: {remote_path} local={local_size} remote={remote_size} -> {'skip' if match else 'upload'}"
-        )
-        if not match:
-            need_upload.append((local_path, remote_path))
+        if remote_size is None:
+            logger.debug(f"Delta: {remote_path} local={local_size} remote=None -> new")
+            new_files.append((local_path, remote_path))
+        elif remote_size != local_size:
+            logger.debug(f"Delta: {remote_path} local={local_size} remote={remote_size} -> changed")
+            changed_files.append((local_path, remote_path))
+        else:
+            logger.debug(f"Delta: {remote_path} local={local_size} remote={remote_size} -> skip")
+            unchanged_files.append((local_path, remote_path))
 
-    return need_upload
+    return DeltaResult(new_files=new_files, changed_files=changed_files, unchanged_files=unchanged_files)
+
+
+def upload_resource_zip(
+    conn: XNATConnection,
+    experiment_id: str,
+    resource_label: str,
+    local_files: list[tuple[Path, str]],
+    xnat_session: str,
+    overwrite: bool = False,
+) -> UploadResult:
+    """Upload files to an XNAT resource as a single ZIP archive."""
+    result = UploadResult(xnat_session=xnat_session, resource_label=resource_label)
+    total = len(local_files)
+
+    try:
+        create_resource(conn, experiment_id, resource_label)
+    except Exception as e:
+        result.fail_count = total
+        result.errors.append(f"Failed to create resource: {_format_error(e)}")
+        return result
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for local_path, remote_path in local_files:
+            zf.write(local_path, remote_path)
+    buf.seek(0)
+
+    url = f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}/files"
+    params: dict[str, str] = {"extract": "true"}
+    if overwrite:
+        params["overwrite"] = "true"
+
+    session = conn.get_session()
+    start = time.monotonic()
+    try:
+        resp = session.put(
+            url,
+            data=buf,
+            params=params,
+            headers={"Content-Type": "application/zip"},
+            timeout=600,
+        )
+        resp.raise_for_status()
+        result.success_count = total
+    except Exception as e:
+        result.fail_count = total
+        result.errors.append(f"Zip upload failed: {_format_error(e)}")
+
+    elapsed = time.monotonic() - start
+    logger.info(
+        f"Zip upload {resource_label}@{xnat_session}: "
+        f"{result.success_count}/{total} files in {elapsed:.1f}s"
+    )
+    return result
 
 
 def discover_bids_sessions(
@@ -308,6 +380,8 @@ class UploadTask:
     experiment_id: str
     resource_label: str
     local_files: list[tuple[Path, str]]
+    overwrite: bool = False
+    delta: bool = False
 
 
 def process_upload(conn: XNATConnection, task: UploadTask) -> UploadResult:
@@ -318,13 +392,24 @@ def process_upload(conn: XNATConnection, task: UploadTask) -> UploadResult:
         f"XNAT:{task.xnat_session} ({len(task.local_files)} files)"
     )
     start = time.monotonic()
-    result = upload_resource(
-        conn,
-        task.experiment_id,
-        task.resource_label,
-        task.local_files,
-        task.xnat_session,
-    )
+    if task.delta:
+        result = upload_resource(
+            conn,
+            task.experiment_id,
+            task.resource_label,
+            task.local_files,
+            task.xnat_session,
+            overwrite=task.overwrite,
+        )
+    else:
+        result = upload_resource_zip(
+            conn,
+            task.experiment_id,
+            task.resource_label,
+            task.local_files,
+            task.xnat_session,
+            overwrite=task.overwrite,
+        )
     elapsed = time.monotonic() - start
     logger.info(
         f"Completed {task.resource_label} for {task.xnat_session} in {elapsed:.1f}s: "
@@ -343,7 +428,7 @@ def push(
     no_bids: bool = False,
     mapping_file: str | None = None,
     pad_width: int = 8,
-    skip_existing: bool = False,
+    overwrite: bool = False,
     delta: bool = False,
     bids_subjects: list[str] | None = None,
     bids_sessions: list[str] | None = None,
@@ -363,8 +448,8 @@ def push(
         no_bids: Skip uploading raw BIDS (derivatives only)
         mapping_file: CSV mapping file path
         pad_width: Zero-pad width for subject number
-        skip_existing: Skip resources that already exist on XNAT
-        delta: Only upload files missing or size-changed on XNAT
+        overwrite: Overwrite existing resources/files on XNAT
+        delta: Only upload files missing or size-changed on XNAT (per-file)
         bids_subjects: Only upload these BIDS subjects
         bids_sessions: Only upload these BIDS sessions
         max_workers: Number of parallel upload threads
@@ -412,6 +497,88 @@ def push(
         tasks: list[UploadTask] = []
         skipped: list[dict] = []
 
+        # Helper to queue a resource (shared by BIDS and derivative paths)
+        def _queue_resource(
+            bids_subject: str,
+            bids_session: str,
+            xnat_subject: str,
+            xnat_session: str,
+            experiment_id: str,
+            resource_label: str,
+            local_files: list[tuple[Path, str]],
+            existing_resources: set[str],
+        ) -> None:
+            if not local_files:
+                return
+
+            if delta:
+                # Delta mode: per-file upload
+                dr = check_resource_delta_remote(
+                    conn, experiment_id, resource_label, local_files
+                )
+                upload_files = list(dr.new_files)
+                if overwrite:
+                    upload_files.extend(dr.changed_files)
+                elif dr.changed_files:
+                    for _, rp in dr.changed_files:
+                        logger.warning(
+                            f"Delta: {rp} size changed in {resource_label}@{xnat_session} "
+                            f"— skipping (use --overwrite to upload)"
+                        )
+                if dr.unchanged_files:
+                    logger.info(
+                        f"Delta: {resource_label}@{xnat_session}: "
+                        f"{len(dr.unchanged_files)} files up-to-date, "
+                        f"{len(upload_files)} to upload"
+                    )
+                if upload_files:
+                    tasks.append(UploadTask(
+                        bids_subject=bids_subject,
+                        bids_session=bids_session,
+                        xnat_subject=xnat_subject,
+                        xnat_session=xnat_session,
+                        experiment_id=experiment_id,
+                        resource_label=resource_label,
+                        local_files=upload_files,
+                        overwrite=bool(dr.changed_files) and overwrite,
+                        delta=True,
+                    ))
+            elif overwrite:
+                # Overwrite mode: zip upload everything
+                tasks.append(UploadTask(
+                    bids_subject=bids_subject,
+                    bids_session=bids_session,
+                    xnat_subject=xnat_subject,
+                    xnat_session=xnat_session,
+                    experiment_id=experiment_id,
+                    resource_label=resource_label,
+                    local_files=local_files,
+                    overwrite=True,
+                ))
+            else:
+                # Default: skip existing resources, zip upload new ones
+                if resource_label in existing_resources:
+                    logger.warning(
+                        f"Skipping {resource_label} for {xnat_session} "
+                        f"(already exists — use --overwrite or --delta)"
+                    )
+                    skipped.append({
+                        "bids": f"{bids_subject}/{bids_session}",
+                        "xnat_session": xnat_session,
+                        "resource": resource_label,
+                        "reason": "resource already exists",
+                    })
+                else:
+                    tasks.append(UploadTask(
+                        bids_subject=bids_subject,
+                        bids_session=bids_session,
+                        xnat_subject=xnat_subject,
+                        xnat_session=xnat_session,
+                        experiment_id=experiment_id,
+                        resource_label=resource_label,
+                        local_files=local_files,
+                    ))
+
         for bids_subject, bids_session in pairs:
             scantype = detect_scantype(bids_dir, bids_subject, bids_session)
             xnat_subject, xnat_session = resolve_xnat_session(
@@ -434,37 +601,16 @@ def push(
             existing_resources = get_existing_resources(experiment_id)
 
             if not no_bids:
-                resource_label = "BIDS"
                 session_bids_dir = bids_dir / bids_subject / bids_session
-
                 if session_bids_dir.is_dir():
                     local_files = collect_files(session_bids_dir, bids_dir)
-
-                    if skip_existing and resource_label in existing_resources:
-                        logger.info(
-                            f"Skipping {resource_label} for {xnat_session} (already exists)"
-                        )
-                        skipped.append({
-                            "bids": f"{bids_subject}/{bids_session}",
-                            "xnat_session": xnat_session,
-                            "resource": resource_label,
-                            "reason": "resource already exists",
-                        })
-                    elif local_files:
-                        tasks.append(UploadTask(
-                            bids_subject=bids_subject,
-                            bids_session=bids_session,
-                            xnat_subject=xnat_subject,
-                            xnat_session=xnat_session,
-                            experiment_id=experiment_id,
-                            resource_label=resource_label,
-                            local_files=local_files,
-                        ))
+                    _queue_resource(
+                        bids_subject, bids_session, xnat_subject, xnat_session,
+                        experiment_id, "BIDS", local_files, existing_resources,
+                    )
 
             for deriv_name in derivatives:
-                resource_label = deriv_name
                 deriv_dir = bids_dir / "derivatives" / deriv_name.lower()
-
                 if not deriv_dir.is_dir():
                     logger.warning(f"Derivative directory not found: {deriv_dir}")
                     continue
@@ -478,44 +624,10 @@ def push(
                     )
                     continue
 
-                if skip_existing and resource_label in existing_resources:
-                    logger.info(
-                        f"Skipping {resource_label} for {xnat_session} (already exists)"
-                    )
-                    skipped.append({
-                        "bids": f"{bids_subject}/{bids_session}",
-                        "xnat_session": xnat_session,
-                        "resource": resource_label,
-                        "reason": "resource already exists",
-                    })
-                    continue
-
-                tasks.append(UploadTask(
-                    bids_subject=bids_subject,
-                    bids_session=bids_session,
-                    xnat_subject=xnat_subject,
-                    xnat_session=xnat_session,
-                    experiment_id=experiment_id,
-                    resource_label=resource_label,
-                    local_files=local_files,
-                ))
-
-        # Delta mode
-        if delta and tasks:
-            logger.info("Delta mode: checking existing files on XNAT...")
-            for task in tasks:
-                original_count = len(task.local_files)
-                task.local_files = check_resource_delta_remote(
-                    conn, task.experiment_id, task.resource_label, task.local_files
+                _queue_resource(
+                    bids_subject, bids_session, xnat_subject, xnat_session,
+                    experiment_id, deriv_name, local_files, existing_resources,
                 )
-                skipped_count = original_count - len(task.local_files)
-                if skipped_count > 0:
-                    logger.info(
-                        f"Delta: {task.resource_label} for {task.xnat_session}: "
-                        f"{skipped_count} files already up-to-date, "
-                        f"{len(task.local_files)} to upload"
-                    )
-            tasks = [t for t in tasks if t.local_files]
 
         total_files = sum(len(t.local_files) for t in tasks)
         logger.info(f"Queued {len(tasks)} upload tasks ({total_files} files)")
