@@ -95,6 +95,33 @@ class TestCollectDerivativeFiles:
         files = collect_derivative_files(deriv, "sub-01", "ses-01")
         assert files == []
 
+    def test_subject_level_anat_with_sessions(self, tmp_path):
+        """Cross-session outputs under sub-XX/anat/ are collected alongside session dirs."""
+        deriv = tmp_path / "fmriprep"
+        (deriv / "sub-01" / "anat").mkdir(parents=True)
+        (deriv / "sub-01" / "anat" / "T1.nii").write_text("anat")
+        (deriv / "sub-01" / "ses-01" / "func").mkdir(parents=True)
+        (deriv / "sub-01" / "ses-01" / "func" / "bold.nii").write_text("bold1")
+        (deriv / "sub-01" / "ses-02" / "func").mkdir(parents=True)
+        (deriv / "sub-01" / "ses-02" / "func" / "bold2.nii").write_text("bold2")
+        (deriv / "dataset_description.json").write_text("{}")
+
+        # Session 1: gets ses-01 files + subject-level anat + top-level files
+        files_s1 = collect_derivative_files(deriv, "sub-01", "ses-01")
+        rel_s1 = [rel for _, rel in files_s1]
+        assert "sub-01/ses-01/func/bold.nii" in rel_s1
+        assert "sub-01/anat/T1.nii" in rel_s1
+        assert "dataset_description.json" in rel_s1
+        assert "sub-01/ses-02/func/bold2.nii" not in rel_s1
+
+        # Session 2: gets ses-02 files + subject-level anat + top-level files
+        files_s2 = collect_derivative_files(deriv, "sub-01", "ses-02")
+        rel_s2 = [rel for _, rel in files_s2]
+        assert "sub-01/ses-02/func/bold2.nii" in rel_s2
+        assert "sub-01/anat/T1.nii" in rel_s2
+        assert "dataset_description.json" in rel_s2
+        assert "sub-01/ses-01/func/bold.nii" not in rel_s2
+
     def test_sourcedata_included(self, tmp_path):
         deriv = tmp_path / "fmriprep"
         (deriv / "sub-01" / "ses-01").mkdir(parents=True)

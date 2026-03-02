@@ -251,6 +251,15 @@ def collect_derivative_files(
             if path.is_file():
                 _add(path)
                 has_subject_data = True
+        # Also collect non-session children of the subject dir
+        # (e.g. sub-XX/anat/ for cross-session anatomicals)
+        for child in sorted(subject_dir.iterdir()):
+            if child.is_dir() and not child.name.startswith("ses-"):
+                for path in sorted(child.rglob("*")):
+                    if path.is_file():
+                        _add(path)
+            elif child.is_file():
+                _add(child)
     elif subject_dir.is_dir():
         has_session_dirs = any(
             d.name.startswith("ses-") for d in subject_dir.iterdir() if d.is_dir()
