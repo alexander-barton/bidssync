@@ -48,13 +48,16 @@ def create_resource(
     session = conn.get_session()
     url = f"{conn.host}/data/experiments/{experiment_id}/resources/{resource_label}"
     resp = session.put(url, timeout=30)
+    if resp.status_code == 409:
+        logger.debug(f"Resource {resource_label} already exists on {experiment_id}")
+        return
     try:
         resp.raise_for_status()
     except requests.HTTPError:
         body = resp.text[:500] if resp.text else "(empty)"
         logger.error(f"HTTP {resp.status_code} creating resource {resource_label}: {body}")
         raise
-    logger.debug(f"Created/verified resource {resource_label} on {experiment_id}")
+    logger.debug(f"Created resource {resource_label} on {experiment_id}")
 
 
 def upload_file(

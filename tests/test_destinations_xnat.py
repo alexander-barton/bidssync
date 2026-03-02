@@ -139,12 +139,23 @@ class TestCreateResource:
         conn = XNATConnection(host="https://x.org", jsessionid="SID")
         mock_session = MagicMock()
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_session.put.return_value = mock_resp
 
         with patch.object(conn, "get_session", return_value=mock_session):
             create_resource(conn, "EXP1", "BIDS")
             mock_session.put.assert_called_once()
+
+    def test_409_already_exists_is_ok(self):
+        conn = XNATConnection(host="https://x.org", jsessionid="SID")
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 409
+        mock_session.put.return_value = mock_resp
+
+        with patch.object(conn, "get_session", return_value=mock_session):
+            create_resource(conn, "EXP1", "BIDS")  # should not raise
 
 
 class TestUploadResource:
